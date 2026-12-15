@@ -18,7 +18,7 @@ jobs:
   build:
     name: Build Quran Atlas Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -30,6 +30,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          echo "Searching for R20 ZIP..."
+
           ZIP="$(find . -type f -iname '*R20*.zip' \
             -not -path './.git/*' | head -n 1)"
 
@@ -40,6 +42,7 @@ jobs:
 
           echo "Using ZIP: $ZIP"
           unzip -t "$ZIP"
+
           mkdir -p extracted
           unzip -oq "$ZIP" -d extracted
 
@@ -56,7 +59,7 @@ jobs:
           fi
 
           echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
-          echo "Project: $PROJECT"
+          echo "Project verified: $PROJECT"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -69,6 +72,9 @@ jobs:
         with:
           channel: stable
           cache: true
+
+      - name: Cache Gradle
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Generate Android platform
         working-directory: ${{ steps.extract.outputs.project }}
@@ -100,12 +106,32 @@ jobs:
           if [ -d test ] && find test -name '*_test.dart' | grep -q .; then
             flutter test --no-pub
           else
-            echo "No remaining Flutter tests. Skipping."
+            echo "No remaining Flutter tests."
           fi
 
       - name: Build Release APK
         working-directory: ${{ steps.extract.outputs.project }}
-        run: flutter build apk --release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for attempt in 1 2 3 4; do
+            echo "APK build attempt $attempt of 4"
+
+            if flutter build apk --release; then
+              echo "APK build completed."
+              exit 0
+            fi
+
+            if [ "$attempt" -lt 4 ]; then
+              WAIT=$((attempt * 60))
+              echo "Waiting ${WAIT} seconds before retry..."
+              sleep "$WAIT"
+            fi
+          done
+
+          echo "::error::APK build failed after 4 attempts."
+          exit 1
 
       - name: Verify APK
         shell: bash
@@ -114,11 +140,17 @@ jobs:
 
           APK="${{ steps.extract.outputs.project }}/build/app/outputs/flutter-apk/app-release.apk"
 
-          test -s "$APK"
+          if [ ! -s "$APK" ]; then
+            echo "::error::APK file not found or empty."
+            exit 1
+          fi
+
           mkdir -p apk-output
           cp "$APK" apk-output/Quran-Atlas-V6-release.apk
 
+          echo "APK generated successfully:"
           ls -lh apk-output/
+
           sha256sum apk-output/Quran-Atlas-V6-release.apk
 
       - name: Upload APK
