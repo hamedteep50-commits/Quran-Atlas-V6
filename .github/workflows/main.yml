@@ -100,6 +100,21 @@ jobs:
             echo "Removed incompatible default template test."
           fi
 
+      - name: Build Release APK
+        working-directory: ${{ steps.extract.outputs.project }}
+        shell: bash
+        run: |
+          set +e
+          flutter build apk --release --verbose
+          RESULT=$?
+          if [ "$RESULT" -ne 0 ]; then
+            echo "========== GRADLE ROOT ERROR =========="
+            find android -type f \( -name "*.log" -o -name "hs_err_pid*.log" \) -print
+            cd android
+            ./gradlew assembleRelease --stacktrace --info
+            exit 1
+          fi
+
       - name: Run remaining Flutter tests
         working-directory: ${{ steps.extract.outputs.project }}
         run: |
@@ -108,20 +123,6 @@ jobs:
           else
             echo "No remaining Flutter tests."
           fi
-
-      - name: Build Release APK
-        working-directory: ${{ steps.extract.outputs.project }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          for attempt in 1 2 3 4; do
-            echo "APK build attempt $attempt of 4"
-
-            if flutter build apk --release; then
-              echo "APK build completed."
-              exit 0
-            fi
 
             if [ "$attempt" -lt 4 ]; then
               WAIT=$((attempt * 60))
