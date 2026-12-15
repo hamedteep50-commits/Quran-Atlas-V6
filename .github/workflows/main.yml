@@ -43,11 +43,10 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Prepare logs
-        shell: bash
+      - name: Create log directory
         run: mkdir -p "$RUNNER_TEMP/atlas-logs"
 
-      - name: Find and extract project ZIP
+      - name: Extract and select R20 project
         shell: bash
         run: |
           set -euo pipefail
@@ -57,7 +56,7 @@ jobs:
           )
 
           if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
-            echo "Expected exactly one ZIP in repository root."
+            echo "ERROR: Exactly one ZIP is required."
             printf '%s\n' "${ZIP_FILES[@]}"
             exit 1
           fi
@@ -68,30 +67,25 @@ jobs:
           mkdir -p "$RUNNER_TEMP/atlas-source"
           unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/atlas-source"
 
-          mapfile -t PUBSPEC_FILES < <(
-            find "$RUNNER_TEMP/atlas-source" -maxdepth 4 -type f -name pubspec.yaml
-          )
+          PROJECT_DIR="$RUNNER_TEMP/atlas-source/QURAN_ATLAS_V6_0"
 
-          if [ "${#PUBSPEC_FILES[@]}" -ne 1 ]; then
-            echo "Could not identify one Flutter project."
-            printf '%s\n' "${PUBSPEC_FILES[@]}"
+          if [ ! -f "$PROJECT_DIR/pubspec.yaml" ]; then
+            echo "ERROR: Main pubspec.yaml not found."
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "${PUBSPEC_FILES[0]}")"
-
           if [ ! -f "$PROJECT_DIR/lib/main.dart" ]; then
-            echo "lib/main.dart is missing."
+            echo "ERROR: Main Dart entry point not found."
             exit 1
           fi
 
           if [ ! -f "$PROJECT_DIR/assets/quran/tanzil_uthmani_v1_1.txt" ]; then
-            echo "Uthmani Quran asset is missing."
+            echo "ERROR: Uthmani Quran asset not found."
             exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project directory: $PROJECT_DIR"
+          echo "Selected main project: $PROJECT_DIR"
 
       - name: Run Python regression tests
         shell: bash
@@ -101,7 +95,7 @@ jobs:
           python -m unittest discover -s tests -v \
             2>&1 | tee "$RUNNER_TEMP/atlas-logs/python-tests.log"
 
-      - name: Generate Android project
+      - name: Generate Android platform
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -115,13 +109,11 @@ jobs:
               --no-pub .
           fi
 
-          # Remove only Flutter's generated default test.
-          # The R20 ZIP does not contain a Flutter test directory.
           if [ -f test/widget_test.dart ]; then
             rm -f test/widget_test.dart
           fi
 
-      - name: Resolve Flutter packages
+      - name: Resolve Flutter dependencies
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -129,7 +121,7 @@ jobs:
           flutter pub get \
             2>&1 | tee "$RUNNER_TEMP/atlas-logs/pub-get.log"
 
-      - name: Analyze Flutter source
+      - name: Analyze Flutter code
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -145,7 +137,7 @@ jobs:
           flutter build apk --release --no-pub --verbose \
             2>&1 | tee "$RUNNER_TEMP/atlas-logs/flutter-build.log"
 
-      - name: Upload release APK
+      - name: Upload APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
