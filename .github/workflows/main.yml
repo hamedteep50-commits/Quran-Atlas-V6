@@ -1,4 +1,4 @@
- - name: Accept Android SDK licenses and install SDK 36
+   - name: Accept Android SDK licenses and install SDK 36
         shell: bash
         run: |
           set -euo pipefail
