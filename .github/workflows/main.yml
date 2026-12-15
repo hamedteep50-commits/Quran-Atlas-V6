@@ -30,8 +30,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "Searching for R20 ZIP..."
-
           ZIP="$(find . -type f -iname '*R20*.zip' \
             -not -path './.git/*' | head -n 1)"
 
@@ -55,6 +53,7 @@ jobs:
 
           if [ -z "$PROJECT" ] || [ ! -f "$PROJECT/pubspec.yaml" ] || [ ! -f "$PROJECT/lib/main.dart" ]; then
             echo "::error::Flutter project not found."
+            find extracted -name pubspec.yaml
             exit 1
           fi
 
@@ -73,6 +72,17 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Set up Android SDK 36
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          yes | sdkmanager --licenses || true
+
+          sdkmanager \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
       - name: Cache Gradle
         uses: gradle/actions/setup-gradle@v4
 
@@ -83,6 +93,53 @@ jobs:
             --platforms=android \
             --org org.quranatlas \
             --project-name quran_atlas .
+
+      - name: Configure Android SDK version
+        working-directory: ${{ steps.extract.outputs.project }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          files = [
+              Path("android/app/build.gradle"),
+              Path("android/app/build.gradle.kts")
+          ]
+
+          found = False
+
+          for path in files:
+              if not path.exists():
+                  continue
+
+              text = path.read_text(encoding="utf-8")
+
+              patterns = [
+                  r'(?m)^(\s*compileSdk\s*=\s*)flutter\.compileSdkVersion',
+                  r'(?m)^(\s*compileSdk\s+)flutter\.compileSdkVersion',
+                  r'(?m)^(\s*compileSdkVersion\s+)flutter\.compileSdkVersion'
+              ]
+
+              for pattern in patterns:
+                  text, count = re.subn(pattern, r'\g<1>36', text)
+
+                  if count:
+                      found = True
+
+              path.write_text(text, encoding="utf-8")
+
+          if not found:
+              raise SystemExit(
+                  "Could not locate compileSdk setting in Android app Gradle file."
+              )
+
+          print("Android compileSdk configured to 36.")
+          PY
+
+          grep -n "compileSdk" android/app/build.gradle* || true
 
       - name: Get dependencies
         working-directory: ${{ steps.extract.outputs.project }}
@@ -100,21 +157,6 @@ jobs:
             echo "Removed incompatible default template test."
           fi
 
-      - name: Build Release APK
-        working-directory: ${{ steps.extract.outputs.project }}
-        shell: bash
-        run: |
-          set +e
-          flutter build apk --release --verbose
-          RESULT=$?
-          if [ "$RESULT" -ne 0 ]; then
-            echo "========== GRADLE ROOT ERROR =========="
-            find android -type f \( -name "*.log" -o -name "hs_err_pid*.log" \) -print
-            cd android
-            ./gradlew assembleRelease --stacktrace --info
-            exit 1
-          fi
-
       - name: Run remaining Flutter tests
         working-directory: ${{ steps.extract.outputs.project }}
         run: |
@@ -124,15 +166,12 @@ jobs:
             echo "No remaining Flutter tests."
           fi
 
-            if [ "$attempt" -lt 4 ]; then
-              WAIT=$((attempt * 60))
-              echo "Waiting ${WAIT} seconds before retry..."
-              sleep "$WAIT"
-            fi
-          done
-
-          echo "::error::APK build failed after 4 attempts."
-          exit 1
+      - name: Build Release APK
+        working-directory: ${{ steps.extract.outputs.project }}
+        shell: bash
+        run: |
+          set -o pipefail
+          flutter build apk --release --verbose 2>&1 | tee build-log.txt
 
       - name: Verify APK
         shell: bash
@@ -142,16 +181,15 @@ jobs:
           APK="${{ steps.extract.outputs.project }}/build/app/outputs/flutter-apk/app-release.apk"
 
           if [ ! -s "$APK" ]; then
-            echo "::error::APK file not found or empty."
+            echo "::error::APK missing or empty."
             exit 1
           fi
 
           mkdir -p apk-output
           cp "$APK" apk-output/Quran-Atlas-V6-release.apk
 
-          echo "APK generated successfully:"
+          echo "APK generated:"
           ls -lh apk-output/
-
           sha256sum apk-output/Quran-Atlas-V6-release.apk
 
       - name: Upload APK
