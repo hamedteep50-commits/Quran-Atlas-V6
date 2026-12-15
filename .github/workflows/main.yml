@@ -44,6 +44,7 @@ jobs:
           cache: true
 
       - name: Create log directory
+        shell: bash
         run: mkdir -p "$RUNNER_TEMP/atlas-logs"
 
       - name: Extract and select R20 project
@@ -85,19 +86,19 @@ jobs:
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Selected main project: $PROJECT_DIR"
+          echo "Main project selected: $PROJECT_DIR"
 
-    - name: Run Python regression tests
-      
+      - name: Install Python test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip pytest
 
       - name: Run Python regression tests
         shell: bash
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
-
-          python -m pip install --upgrade pip pytest
-
           python -m pytest -q tests \
             2>&1 | tee "$RUNNER_TEMP/atlas-logs/python-tests.log"
 
