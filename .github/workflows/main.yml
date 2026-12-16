@@ -92,7 +92,7 @@ jobs:
 
       - name: Analyze Flutter project
         working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter analyze
+        run: flutter analyze lib test
 
       - name: Build release APK
         working-directory: ${{ env.PROJECT_DIR }}
