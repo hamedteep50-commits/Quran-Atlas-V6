@@ -16,13 +16,13 @@ jobs:
   build-apk:
     name: Test and Build Quran Atlas APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 50
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check and extract ZIP
+      - name: Extract project ZIP
         shell: bash
         run: |
           set -euo pipefail
@@ -40,16 +40,8 @@ jobs:
 
           PROJECT_DIR="$RUNNER_TEMP/atlas-source/QURAN_ATLAS_V6_0"
 
-          if [ ! -f "$PROJECT_DIR/pubspec.yaml" ]; then
-            echo "ERROR: Flutter project not found."
-            find "$RUNNER_TEMP/atlas-source" -name pubspec.yaml
-            exit 1
-          fi
-
-          if [ ! -d "$PROJECT_DIR/tests" ]; then
-            echo "ERROR: Python tests folder not found."
-            exit 1
-          fi
+          test -f "$PROJECT_DIR/pubspec.yaml"
+          test -d "$PROJECT_DIR/tests"
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
@@ -79,6 +71,18 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          accept-android-sdk-licenses: true
+
+      - name: Install Android SDK 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager --list_installed
+
       - name: Prepare Android project
         shell: bash
         run: |
@@ -92,14 +96,7 @@ jobs:
 
           cp -R "$RUNNER_TEMP/android-scaffold/android" "$PROJECT_DIR/android"
 
-      - name: Install Android SDK 36
-        shell: bash
-        run: |
-          set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platforms;android-36"
-
-      - name: Set Android compileSdk to 36
+      - name: Configure Android compile SDK
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
@@ -123,46 +120,39 @@ jobs:
 
           patterns = [
               r'compileSdk\s*=\s*flutter\.compileSdkVersion',
+              r'compileSdk\s+flutter\.compileSdkVersion',
               r'compileSdkVersion\s+flutter\.compileSdkVersion',
-              r'compileSdkVersion\s*=\s*34',
-              r'compileSdk\s*=\s*34',
+              r'compileSdkVersion\s*=\s*flutter\.compileSdkVersion',
+              r'compileSdk\s*=\s*\d+',
+              r'compileSdkVersion\s*=?\s*\d+',
           ]
 
-          updated = False
+          replacement = (
+              "compileSdk = 36"
+              if gradle_file.suffix == ".kts"
+              else "compileSdkVersion 36"
+          )
 
           for pattern in patterns:
-              source, count = re.subn(
-                  pattern,
-                  lambda _: (
-                      "compileSdk = 36"
-                      if "compileSdk =" in pattern
-                      else "compileSdkVersion 36"
-                  ),
-                  source,
-                  count=1,
-              )
+              source, count = re.subn(pattern, replacement, source, count=1)
               if count:
-                  updated = True
                   break
-
-          if not updated:
-              if re.search(r'compileSdk\s*=\s*36|compileSdkVersion\s+36', source):
-                  print("compileSdk is already 36.")
-              else:
-                  raise SystemExit(
-                      "ERROR: Could not safely update compileSdk. "
-                      "Gradle file format is unexpected."
-                  )
+          else:
+              raise SystemExit("ERROR: Could not locate compileSdk setting.")
 
           gradle_file.write_text(source, encoding="utf-8")
-          print(f"compileSdk 36 configured in {gradle_file}")
+
+          print(f"Updated {gradle_file}")
+          print("compileSdk = 36")
           PY
+
+          grep -n "compileSdk" android/app/build.gradle*
 
       - name: Get Flutter dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         run: flutter pub get
 
-      - name: Fix deprecated Tafsir dropdown property
+      - name: Fix Tafsir dropdown property
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
@@ -203,8 +193,14 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           set -euo pipefail
+
           APK="build/app/outputs/flutter-apk/app-release.apk"
-          test -s "$APK"
+
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK was not created."
+            exit 1
+          fi
+
           ls -lh "$APK"
           sha256sum "$APK"
 
