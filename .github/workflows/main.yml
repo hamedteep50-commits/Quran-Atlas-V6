@@ -1,0 +1,188 @@
+name: Quran Atlas V6 - R27 Ramadan APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '*.zip'
+      - '.github/workflows/main.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Build Quran Atlas R27
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip zip rsync
+
+      - name: Extract Atlas ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p extracted
+          shopt -s nullglob
+
+          zips=( *.zip )
+
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "ERROR: No ZIP file found in repository root."
+            exit 1
+          fi
+
+          for file in "${zips[@]}"; do
+            echo "Extracting: $file"
+            mkdir -p "extracted/${file%.zip}"
+            unzip -q "$file" -d "extracted/${file%.zip}"
+          done
+
+      - name: Find Flutter project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT=""
+
+          while IFS= read -r pubspec; do
+            dir="$(dirname "$pubspec")"
+
+            if [[ "$dir" == */old/* ]] || \
+               [[ "$dir" == */old0/* ]] || \
+               [[ "$dir" == */backup/* ]]; then
+              continue
+            fi
+
+            if [ -f "$dir/lib/main.dart" ]; then
+              PROJECT="$dir"
+              break
+            fi
+          done < <(find extracted -name pubspec.yaml -type f)
+
+          if [ -z "$PROJECT" ]; then
+            echo "ERROR: No valid Flutter project found."
+            find extracted -name pubspec.yaml -type f
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          echo "Selected project: $PROJECT"
+
+      - name: Configure Android permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_DIR"
+
+          mkdir -p android/app/src/main
+
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+
+          if [ ! -f "$MANIFEST" ]; then
+            flutter create \
+              --platforms=android \
+              --org org.quranatlas \
+              --project-name quran_atlas .
+          fi
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          s = p.read_text(encoding="utf-8")
+
+          permissions = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
+              "android.permission.WAKE_LOCK",
+              "android.permission.SCHEDULE_EXACT_ALARM",
+              "android.permission.USE_EXACT_ALARM",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+          ]
+
+          for perm in permissions:
+              tag = f'<uses-permission android:name="{perm}" />'
+              if perm not in s:
+                  s = re.sub(
+                      r'(<manifest\b[^>]*>)',
+                      r'\1\n    ' + tag,
+                      s,
+                      count=1
+                  )
+
+          p.write_text(s, encoding="utf-8")
+          print("Android permissions configured.")
+          PY
+
+      - name: Flutter dependencies
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          flutter pub get
+
+      - name: Analyze Flutter source
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          flutter analyze lib --no-pub --no-fatal-infos
+
+      - name: Build release APK
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          flutter build apk --release
+
+      - name: Verify APK
+        run: |
+          set -euo pipefail
+
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK was not generated."
+            exit 1
+          fi
+
+          mkdir -p release
+          cp "$APK" release/Quran-Atlas-R27.apk
+
+          sha256sum release/Quran-Atlas-R27.apk
+          ls -lh release/Quran-Atlas-R27.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: Quran-Atlas-R27-APK
+          path: release/Quran-Atlas-R27.apk
+          if-no-files-found: error
+          retention-days: 30
