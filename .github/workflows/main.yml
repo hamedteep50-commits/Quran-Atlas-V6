@@ -44,6 +44,7 @@ jobs:
 
           if [ "${#ZIPS[@]}" -ne 1 ]; then
             echo "ERROR: Exactly one ZIP file is required."
+            printf '%s\n' "${ZIPS[@]:-No ZIP found}"
             exit 1
           fi
 
@@ -74,7 +75,7 @@ jobs:
           fi
 
           echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
-          echo "Project: $PROJECT"
+          echo "Flutter project: $PROJECT"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -92,9 +93,9 @@ jobs:
         uses: android-actions/setup-android@v4
         with:
           accept-android-sdk-licenses: true
-          packages: 'platform-tools'
+          packages: platform-tools
 
-      - name: Install Android SDK
+      - name: Install Android SDK components
         shell: bash
         run: |
           set -euo pipefail
@@ -108,8 +109,7 @@ jobs:
           fi
 
           yes | "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" \
-            --licenses >/dev/null || true
+            --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
 
           "$SDKMANAGER" \
             --sdk_root="$ANDROID_HOME" \
@@ -131,160 +131,235 @@ jobs:
               .
           fi
 
-          test -f android/gradlew
+          test -f android/gradlew || {
+            echo "ERROR: Android Gradle wrapper missing."
+            exit 1
+          }
 
-      - name: Fix Android Gradle compatibility
+      - name: Repair Android Gradle configuration
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
 
-          APP_GRADLE=""
-
-          if [ -f android/app/build.gradle.kts ]; then
-            APP_GRADLE="android/app/build.gradle.kts"
-          elif [ -f android/app/build.gradle ]; then
-            APP_GRADLE="android/app/build.gradle"
-          else
-            echo "ERROR: App Gradle file not found."
-            exit 1
-          fi
-
-          python3 - "$APP_GRADLE" <<'PY'
+          python3 - <<'PY'
           from pathlib import Path
           import re
-          import sys
 
-          p = Path(sys.argv[1])
+          app = Path("android/app")
+          kts = app / "build.gradle.kts"
+          groovy = app / "build.gradle"
+
+          if kts.exists():
+              p = kts
+              is_kts = True
+          elif groovy.exists():
+              p = groovy
+              is_kts = False
+          else:
+              raise SystemExit("ERROR: app Gradle file not found.")
+
           content = p.read_text()
 
+          # Remove old workflow-generated blocks, if present.
           marker = "// Quran Atlas: consistent Java/Kotlin JVM target and desugaring"
-
-          # Remove the old workflow-generated duplicate block.
           if marker in content:
               content = content[:content.index(marker)].rstrip()
 
-          is_kts = p.suffix == ".kts"
+          # Remove legacy kotlinOptions blocks; use compilerOptions instead.
+          def remove_named_block(source, name):
+              pattern = re.compile(r'\b' + re.escape(name) + r'\s*\{')
+              while True:
+                  match = pattern.search(source)
+                  if not match:
+                      return source
+                  opening = source.find("{", match.start())
+                  depth = 0
+                  closing = None
+                  for i in range(opening, len(source)):
+                      if source[i] == "{":
+                          depth += 1
+                      elif source[i] == "}":
+                          depth -= 1
+                          if depth == 0:
+                              closing = i
+                              break
+                  if closing is None:
+                      raise SystemExit("Unclosed block: " + name)
+                  source = source[:match.start()] + source[closing + 1:]
 
-          # Align Java compilation with Kotlin JVM 17.
-          content = content.replace(
-              "JavaVersion.VERSION_1_8",
-              "JavaVersion.VERSION_17"
-          )
-          content = content.replace(
-              "JavaVersion.VERSION_11",
-              "JavaVersion.VERSION_17"
-          )
+          content = remove_named_block(content, "kotlinOptions")
 
-          # Update existing compileOptions block, without adding
-          # a second android block.
-          match = re.search(
-              r'compileOptions\s*\{([^}]*)\}',
-              content,
-              re.DOTALL
-          )
+          # Find the existing android block without creating a second one.
+          def find_block(source, name):
+              match = re.search(r'\b' + re.escape(name) + r'\s*\{', source)
+              if not match:
+                  return None
+              opening = source.find("{", match.start())
+              depth = 0
+              for i in range(opening, len(source)):
+                  if source[i] == "{":
+                      depth += 1
+                  elif source[i] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return match.start(), opening, i
+              raise SystemExit("Unclosed block: " + name)
 
-          if match:
-              inner = match.group(1)
+          android_block = find_block(content, "android")
+          if android_block is None:
+              raise SystemExit("ERROR: android block not found.")
 
-              if is_kts:
-                  if "sourceCompatibility" not in inner:
-                      inner += "\n        sourceCompatibility = JavaVersion.VERSION_17"
-                  if "targetCompatibility" not in inner:
-                      inner += "\n        targetCompatibility = JavaVersion.VERSION_17"
-                  if "isCoreLibraryDesugaringEnabled" not in inner:
-                      inner += "\n        isCoreLibraryDesugaringEnabled = true"
-              else:
-                  if "sourceCompatibility" not in inner:
-                      inner += "\n        sourceCompatibility JavaVersion.VERSION_17"
-                  if "targetCompatibility" not in inner:
-                      inner += "\n        targetCompatibility JavaVersion.VERSION_17"
-                  if "coreLibraryDesugaringEnabled" not in inner:
-                      inner += "\n        coreLibraryDesugaringEnabled true"
+          start, opening, closing = android_block
+          body = content[opening + 1:closing]
 
-              content = (
-                  content[:match.start(1)]
-                  + inner
-                  + content[match.end(1):]
+          # Set compile SDK.
+          if is_kts:
+              body = re.sub(
+                  r'compileSdk\s*=\s*[^ \n]+',
+                  'compileSdk = 36',
+                  body,
+                  count=1
               )
           else:
-              android_match = re.search(r'\bandroid\s*\{', content)
+              body = re.sub(
+                  r'compileSdk\s+[^ \n]+',
+                  'compileSdk 36',
+                  body,
+                  count=1
+              )
 
-              if not android_match:
-                  raise SystemExit("ERROR: android block not found.")
+          # Ensure Java 17 and core library desugaring in existing compileOptions.
+          compile_block = find_block(body, "compileOptions")
 
-              if is_kts:
-                  block = """
+          if compile_block is None:
+              compile_text = """
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
                   isCoreLibraryDesugaringEnabled = true
               }
-          """
-              else:
-                  block = """
+              """ if is_kts else """
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
                   coreLibraryDesugaringEnabled true
               }
-          """
+              """
+              body = body.rstrip() + "\n" + compile_text + "\n"
+          else:
+              cs, co, cc = compile_block
+              cb = body[co + 1:cc]
 
-              insert_at = android_match.end()
-              content = content[:insert_at] + "\n" + block + content[insert_at:]
-
-          # Add the desugaring dependency only once.
-          if "desugar_jdk_libs" not in content:
               if is_kts:
-                  content += """
-
-          dependencies {
-              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
-          }
-          """
+                  cb = re.sub(
+                      r'sourceCompatibility\s*=\s*[^ \n]+',
+                      'sourceCompatibility = JavaVersion.VERSION_17',
+                      cb
+                  )
+                  cb = re.sub(
+                      r'targetCompatibility\s*=\s*[^ \n]+',
+                      'targetCompatibility = JavaVersion.VERSION_17',
+                      cb
+                  )
+                  if "sourceCompatibility" not in cb:
+                      cb += "\nsourceCompatibility = JavaVersion.VERSION_17\n"
+                  if "targetCompatibility" not in cb:
+                      cb += "\ntargetCompatibility = JavaVersion.VERSION_17\n"
+                  if "isCoreLibraryDesugaringEnabled" not in cb:
+                      cb += "\nisCoreLibraryDesugaringEnabled = true\n"
               else:
-                  content += """
+                  cb = re.sub(
+                      r'sourceCompatibility\s+[^ \n]+',
+                      'sourceCompatibility JavaVersion.VERSION_17',
+                      cb
+                  )
+                  cb = re.sub(
+                      r'targetCompatibility\s+[^ \n]+',
+                      'targetCompatibility JavaVersion.VERSION_17',
+                      cb
+                  )
+                  if "sourceCompatibility" not in cb:
+                      cb += "\nsourceCompatibility JavaVersion.VERSION_17\n"
+                  if "targetCompatibility" not in cb:
+                      cb += "\ntargetCompatibility JavaVersion.VERSION_17\n"
+                  if "coreLibraryDesugaringEnabled" not in cb:
+                      cb += "\ncoreLibraryDesugaringEnabled true\n"
 
-          dependencies {
-              coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
-          }
-          """
+              body = body[:co + 1] + cb + body[cc:]
 
-          p.write_text(content.rstrip() + "\n")
-          print("Updated:", p)
-          print("Java target: 17")
-          print("Desugaring: enabled")
-          print("Duplicate generated Android block: removed")
-          PY
+          # Rebuild the same android block; do not append another one.
+          android_block = find_block(content, "android")
+          _, opening, closing = android_block
+          content = content[:opening + 1] + body + content[closing:]
 
-          # Set AGP 9 compatibility flags.
-          PROPS="android/gradle.properties"
-          touch "$PROPS"
+          # Configure Kotlin using the supported compilerOptions DSL.
+          kotlin_config = (
+              '\nkotlin {\n'
+              '    compilerOptions {\n'
+              '        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)\n'
+              '    }\n'
+              '}\n'
+          )
 
-          python3 - "$PROPS" <<'PY'
-          from pathlib import Path
-          import sys
+          if "jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)" not in content:
+              content = content.rstrip() + "\n" + kotlin_config
 
-          p = Path(sys.argv[1])
-          lines = p.read_text().splitlines()
+          # Add desugaring dependency exactly once.
+          if "desugar_jdk_libs" not in content:
+              dependency = (
+                  '\ndependencies {\n'
+                  '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")\n'
+                  '}\n'
+              ) if is_kts else (
+                  "\ndependencies {\n"
+                  "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'\n"
+                  "}\n"
+              )
+              content = content.rstrip() + "\n" + dependency
+
+          p.write_text(content)
+
+          # AGP 9 compatibility for Flutter projects still using legacy KGP.
+          props = Path("android/gradle.properties")
+          props.parent.mkdir(parents=True, exist_ok=True)
+          existing = props.read_text() if props.exists() else ""
 
           settings = {
               "android.builtInKotlin": "false",
               "android.newDsl": "false",
           }
 
+          lines = [
+              line for line in existing.splitlines()
+              if not any(line.strip().startswith(key + "=") for key in settings)
+          ]
           for key, value in settings.items():
-              lines = [
-                  line for line in lines
-                  if not line.strip().startswith(key + "=")
-              ]
               lines.append(f"{key}={value}")
 
-          p.write_text("\n".join(lines) + "\n")
-          print(p.read_text())
+          props.write_text("\n".join(lines) + "\n")
+
+          # Basic integrity checks.
+          final = p.read_text()
+          if final.count("android {") > 1:
+              raise SystemExit("ERROR: More than one android block remains.")
+          if "kotlinOptions" in final:
+              raise SystemExit("ERROR: Legacy kotlinOptions remains.")
+          if "desugar_jdk_libs" not in final:
+              raise SystemExit("ERROR: Desugaring dependency missing.")
+
+          print("Gradle file repaired:", p)
+          print("Java target: 17")
+          print("Kotlin compilerOptions target: 17")
+          print("Desugaring: enabled")
+          print("AGP compatibility flags: set")
           PY
 
-          echo "Gradle compatibility configured."
+          echo "----- Gradle configuration -----"
+          cat android/gradle.properties
+          grep -n -E \
+            'compileSdk|compileOptions|VERSION_17|jvmTarget|desugar_jdk_libs|kotlinOptions' \
+            android/app/build.gradle* || true
 
       - name: Get Flutter dependencies
         shell: bash
@@ -298,21 +373,26 @@ jobs:
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
+          flutter analyze --no-fatal-infos --no-fatal-warnings lib
 
-          flutter analyze \
-            --no-fatal-infos \
-            --no-fatal-warnings \
-            lib
+      - name: Verify Gradle configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          chmod +x android/gradlew
+          cd android
+          ./gradlew --version
+          ./gradlew :app:tasks --all
 
       - name: Build release APK
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
-
           flutter build apk --release
 
-      - name: Verify APK and SHA256
+      - name: Verify APK and calculate SHA256
         shell: bash
         run: |
           set -euo pipefail
@@ -334,7 +414,7 @@ jobs:
 
           ls -lh "$GITHUB_WORKSPACE/release/"
 
-      - name: Upload APK
+      - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
           name: Quran-Atlas-V6-APK
