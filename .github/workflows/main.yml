@@ -51,7 +51,9 @@ jobs:
           mkdir -p extracted
           unzip -oq "$ZIP_FILE" -d extracted
 
-      - name: Locate main Flutter project
+          echo "R24 extraction completed."
+
+      - name: Locate actual Flutter project
         shell: bash
         run: |
           set -euo pipefail
@@ -66,7 +68,9 @@ jobs:
               break
             fi
           done < <(
-            find extracted -type f -name pubspec.yaml \
+            find extracted \
+              -type f \
+              -name pubspec.yaml \
               ! -path '*/old/*' \
               ! -path '*/old0/*'
           )
@@ -77,39 +81,105 @@ jobs:
             exit 1
           fi
 
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+
           echo "Selected project: $PROJECT"
 
-          mkdir -p build_src
+          test -f "$PROJECT/pubspec.yaml"
+          test -f "$PROJECT/lib/main.dart"
+          test -f "$PROJECT/lib/quran_repository.dart"
+          test -f "$PROJECT/assets/quran/tanzil_uthmani_v1_1.txt"
+          test -f "$PROJECT/assets/quran/tanzil_simple_v1_1.txt"
 
-          cp "$PROJECT/pubspec.yaml" build_src/
-          cp -a "$PROJECT/lib" build_src/
+      - name: Remove unused import
+        shell: bash
+        run: |
+          set -euo pipefail
 
-          if [ -d "$PROJECT/assets" ]; then
-            cp -a "$PROJECT/assets" build_src/
-          fi
+          FILE="$PROJECT_DIR/lib/main.dart"
 
-          test -f build_src/pubspec.yaml
-          test -f build_src/lib/main.dart
+          sed -i \
+            "/import 'ui\\/shia_azan_page.dart';/d" \
+            "$FILE"
+
+          echo "Unused import removed."
 
       - name: Generate Android project
-        working-directory: build_src
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
-          flutter create \
-            --platforms=android \
-            --org org.quranatlas \
-            --project-name quran_atlas \
-            .
+          set -euo pipefail
 
-      - name: Get dependencies
-        working-directory: build_src
+          if [ ! -f android/app/build.gradle ] && \
+             [ ! -f android/app/build.gradle.kts ]; then
+
+            flutter create \
+              --platforms=android \
+              --org org.quranatlas \
+              --project-name quran_atlas \
+              .
+          fi
+
+      - name: Configure Android permissions
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          MANIFEST="$PROJECT_DIR/android/app/src/main/AndroidManifest.xml"
+
+          test -f "$MANIFEST"
+
+          python3 - "$MANIFEST" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          content = path.read_text(encoding="utf-8")
+
+          permissions = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.POST_NOTIFICATIONS",
+          ]
+
+          missing = [
+              p for p in permissions
+              if f'android:name="{p}"' not in content
+          ]
+
+          if missing:
+              additions = "\n".join(
+                  f'    <uses-permission android:name="{p}" />'
+                  for p in missing
+              )
+
+              pos = content.find(">", content.find("<manifest"))
+              if pos < 0:
+                  raise SystemExit("Invalid AndroidManifest.xml")
+
+              content = (
+                  content[:pos + 1]
+                  + "\n"
+                  + additions
+                  + content[pos + 1:]
+              )
+
+              path.write_text(content, encoding="utf-8")
+
+          print("Android permissions checked.")
+          PY
+
+      - name: Get Flutter dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
         run: flutter pub get
 
-      - name: Analyze main Dart source
-        working-directory: build_src
+      - name: Analyze main Flutter source
+        working-directory: ${{ env.PROJECT_DIR }}
         run: flutter analyze lib --no-pub
 
       - name: Build Release APK
-        working-directory: build_src
+        working-directory: ${{ env.PROJECT_DIR }}
         run: flutter build apk --release
 
       - name: Verify APK
@@ -117,21 +187,21 @@ jobs:
         run: |
           set -euo pipefail
 
-          APK="build_src/build/app/outputs/flutter-apk/app-release.apk"
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
 
           if [ ! -s "$APK" ]; then
-            echo "ERROR: APK not generated."
+            echo "ERROR: APK was not generated."
             exit 1
           fi
 
-          echo "APK generated successfully."
+          echo "APK successfully generated."
           ls -lh "$APK"
           sha256sum "$APK"
 
-      - name: Upload APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
           name: Quran-Atlas-V6-R24-Release-APK
-          path: build_src/build/app/outputs/flutter-apk/app-release.apk
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 30
