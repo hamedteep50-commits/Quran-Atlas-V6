@@ -1,177 +1,120 @@
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+name: Quran Atlas V6 Android APK
 
-import 'package:webview_flutter/webview_flutter.dart';
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '*.zip'
+      - '.github/workflows/main.yml'
 
-class NamazModulePage extends StatefulWidget {
-  final String title;
-  final String assetPath;
+permissions:
+  contents: read
 
-  const NamazModulePage({
-    super.key,
-    required this.title,
-    required this.assetPath,
-  });
+jobs:
+  build-apk:
+    name: Build Quran Atlas APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
 
-  @override
-  State<NamazModulePage> createState() => _NamazModulePageState();
-}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-class _NamazModulePageState extends State<NamazModulePage> {
-  late final WebViewController _controller;
+      - name: Extract project ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
 
-  bool _loading = true;
-  String? _error;
+          mapfile -t ZIP_FILES < <(find . -maxdepth 1 -type f -name '*.zip')
 
-  @override
-  void initState() {
-    super.initState();
-    _initializeWebView();
-  }
+          if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
+            echo "ERROR: Exactly one project ZIP must exist in repository root."
+            printf '%s\n' "${ZIP_FILES[@]}"
+            exit 1
+          fi
 
-  Future<void> _initializeWebView() async {
-    _controller = WebViewController();
+          mkdir -p "$RUNNER_TEMP/atlas-source"
+          unzip -q "${ZIP_FILES[0]}" -d "$RUNNER_TEMP/atlas-source"
 
-    await _controller.setJavaScriptMode(
-      JavaScriptMode.unrestricted,
-    );
+          PROJECT_DIR="$RUNNER_TEMP/atlas-source/QURAN_ATLAS_V6_0"
 
-    await _controller.setBackgroundColor(
-      const Color(0xfff4f7f5),
-    );
+          if [ ! -f "$PROJECT_DIR/pubspec.yaml" ]; then
+            echo "ERROR: Flutter pubspec.yaml not found."
+            find "$RUNNER_TEMP/atlas-source" -name pubspec.yaml
+            exit 1
+          fi
 
-    await _controller.setNavigationDelegate(
-      NavigationDelegate(
-        onPageStarted: (_) {
-          if (!mounted) return;
-          setState(() {
-            _loading = true;
-            _error = null;
-          });
-        },
-        onPageFinished: (_) {
-          if (!mounted) return;
-          setState(() => _loading = false);
-        },
-        onWebResourceError: (error) {
-          if (error.isForMainFrame == true && mounted) {
-            setState(() {
-              _loading = false;
-              _error = 'خطا در اجرای بخش: ${error.description}';
-            });
-          }
-        },
-      ),
-    );
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-    await _loadModule();
-  }
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
 
-  Future<void> _loadModule() async {
-    try {
-      if (mounted) {
-        setState(() {
-          _loading = true;
-          _error = null;
-        });
-      }
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
 
-      final html = await rootBundle.loadString(widget.assetPath);
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-      const cssPath = 'assets/namaz_modules/common/style.css';
-      const jsPath = 'assets/namaz_modules/common/app.js';
+      - name: Install Android SDK 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
-      final css = await rootBundle.loadString(cssPath);
-      final js = await rootBundle.loadString(jsPath);
+      - name: Prepare Android project
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      var page = html;
+          if [ ! -d android ]; then
+            flutter create \
+              --platforms=android \
+              --org org.quranatlas \
+              --project-name quran_atlas \
+              .
+          fi
 
-      page = page.replaceFirst(
-        RegExp(
-          r'<link[^>]+href=["\']\.\./common/style\.css["\'][^>]*>',
-          caseSensitive: false,
-        ),
-        '<style>\n$css\n</style>',
-      );
+      - name: Get Flutter dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter pub get
 
-      page = page.replaceFirst(
-        RegExp(
-          r'<script[^>]+src=["\']\.\./common/app\.js["\'][^>]*>\s*</script>',
-          caseSensitive: false,
-        ),
-        '<script>\n$js\n</script>',
-      );
+      - name: Analyze Flutter project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter analyze --no-fatal-infos lib
 
-      await _controller.loadHtmlString(
-        page,
-        baseUrl: 'https://appassets.androidplatform.net/',
-      );
+      - name: Build release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter build apk --release
 
-    } catch (e) {
-      if (!mounted) return;
+      - name: Verify APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      setState(() {
-        _loading = false;
-        _error = 'اجرای ماژول ممکن نشد: $e';
-      });
-    }
-  }
+          APK="build/app/outputs/flutter-apk/app-release.apk"
 
-  @override
-  Widget build(BuildContext context) {
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: Scaffold(
-        appBar: AppBar(
-          title: Text(widget.title),
-          actions: [
-            IconButton(
-              tooltip: 'بارگذاری دوباره',
-              onPressed: _loadModule,
-              icon: const Icon(Icons.refresh),
-            ),
-          ],
-        ),
-        body: Stack(
-          children: [
-            WebViewWidget(controller: _controller),
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK was not created."
+            exit 1
+          fi
 
-            if (_loading)
-              const Align(
-                alignment: Alignment.topCenter,
-                child: LinearProgressIndicator(),
-              ),
+          echo "APK successfully created."
+          ls -lh "$APK"
+          sha256sum "$APK"
 
-            if (_error != null)
-              Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.error_outline,
-                        size: 44,
-                        color: Colors.red,
-                      ),
-                      const SizedBox(height: 12),
-                      Text(
-                        _error!,
-                        textAlign: TextAlign.center,
-                      ),
-                      const SizedBox(height: 16),
-                      FilledButton.icon(
-                        onPressed: _loadModule,
-                        icon: const Icon(Icons.refresh),
-                        label: const Text('تلاش دوباره'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quran-Atlas-V6-Release-APK
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
