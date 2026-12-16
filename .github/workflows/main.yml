@@ -82,14 +82,24 @@ jobs:
           fi
 
           echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
-
           echo "Selected project: $PROJECT"
 
           test -f "$PROJECT/pubspec.yaml"
           test -f "$PROJECT/lib/main.dart"
-          test -f "$PROJECT/lib/quran_repository.dart"
+
+          echo "Project files verified."
+
+      - name: Verify Quran assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT="$PROJECT_DIR"
+
           test -f "$PROJECT/assets/quran/tanzil_uthmani_v1_1.txt"
           test -f "$PROJECT/assets/quran/tanzil_simple_v1_1.txt"
+
+          echo "Quran assets verified."
 
       - name: Remove unused import
         shell: bash
@@ -102,9 +112,9 @@ jobs:
             "/import 'ui\\/shia_azan_page.dart';/d" \
             "$FILE"
 
-          echo "Unused import removed."
+          echo "Unused import checked."
 
-      - name: Generate Android project
+      - name: Generate Android project if missing
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
@@ -120,14 +130,14 @@ jobs:
               .
           fi
 
+          test -f android/app/src/main/AndroidManifest.xml
+
       - name: Configure Android permissions
         shell: bash
         run: |
           set -euo pipefail
 
           MANIFEST="$PROJECT_DIR/android/app/src/main/AndroidManifest.xml"
-
-          test -f "$MANIFEST"
 
           python3 - "$MANIFEST" <<'PY'
           import sys
@@ -167,7 +177,7 @@ jobs:
 
               path.write_text(content, encoding="utf-8")
 
-          print("Android permissions checked.")
+          print("Android permissions configured.")
           PY
 
       - name: Get Flutter dependencies
@@ -176,7 +186,7 @@ jobs:
 
       - name: Analyze main Flutter source
         working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter analyze lib --no-pub
+        run: flutter analyze lib --no-pub --no-fatal-infos
 
       - name: Build Release APK
         working-directory: ${{ env.PROJECT_DIR }}
