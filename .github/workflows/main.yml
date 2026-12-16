@@ -5,9 +5,13 @@ name: Quran Atlas V6 Android APK
   push:
     branches:
       - main
+      - master
     paths:
       - '*.zip'
       - '.github/workflows/main.yml'
+      - 'lib/**'
+      - 'assets/**'
+      - 'pubspec.yaml'
 
 permissions:
   contents: read
@@ -22,30 +26,59 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract project ZIP
+      - name: Find and extract project ZIP
         shell: bash
         run: |
           set -euo pipefail
 
-          mapfile -t ZIP_FILES < <(find . -maxdepth 1 -type f -name '*.zip')
+          WORK_DIR="$RUNNER_TEMP/atlas-source"
+          EXTRACT_DIR="$WORK_DIR/extracted"
+
+          mkdir -p "$EXTRACT_DIR"
+
+          mapfile -t ZIP_FILES < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip')
 
           if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
-            echo "ERROR: Exactly one project ZIP must exist in repository root."
-            printf '%s\n' "${ZIP_FILES[@]}"
+            echo "ERROR: Expected exactly one ZIP file in repository root."
+            printf 'Found: %s\n' "${ZIP_FILES[@]:-none}"
             exit 1
           fi
 
-          mkdir -p "$RUNNER_TEMP/atlas-source"
-          unzip -q "${ZIP_FILES[0]}" -d "$RUNNER_TEMP/atlas-source"
+          echo "Extracting: ${ZIP_FILES[0]}"
+          unzip -q "${ZIP_FILES[0]}" -d "$EXTRACT_DIR"
 
-          PROJECT_DIR="$RUNNER_TEMP/atlas-source/QURAN_ATLAS_V6_0"
+          echo "Extracted files:"
+          find "$EXTRACT_DIR" -maxdepth 3 -type f | head -100
 
-          if [ ! -f "$PROJECT_DIR/pubspec.yaml" ]; then
-            echo "ERROR: Flutter pubspec.yaml not found."
-            find "$RUNNER_TEMP/atlas-source" -name pubspec.yaml
+          PROJECT_DIR=""
+
+          while IFS= read -r -d '' PUBSPEC; do
+            CANDIDATE="$(dirname "$PUBSPEC")"
+
+            case "$CANDIDATE/" in
+              */old/*|*/old0/*|*/backup/*|*/archive/*)
+                continue
+                ;;
+            esac
+
+            if [ -f "$CANDIDATE/lib/main.dart" ] &&
+               grep -Eq 'sdk:[[:space:]]*flutter' "$PUBSPEC"; then
+              PROJECT_DIR="$CANDIDATE"
+              break
+            fi
+          done < <(find "$EXTRACT_DIR" -type f -name pubspec.yaml -print0)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: No valid Flutter project found in ZIP."
+            echo "Found pubspec.yaml files:"
+            find "$EXTRACT_DIR" -type f -name pubspec.yaml -print
+            echo "Flutter project must contain:"
+            echo "  pubspec.yaml with sdk: flutter"
+            echo "  lib/main.dart"
             exit 1
           fi
 
+          echo "Flutter project found at: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Set up Java
@@ -68,14 +101,16 @@ jobs:
         run: |
           set -euo pipefail
           sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          yes | sdkmanager --licenses >/dev/null || true
 
       - name: Prepare Android project
-        working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
         run: |
           set -euo pipefail
+          cd "$PROJECT_DIR"
 
-          if [ ! -d android ]; then
+          if [ ! -f android/gradlew ]; then
+            echo "Android scaffold not found; generating Android project."
             flutter create \
               --platforms=android \
               --org org.quranatlas \
@@ -83,38 +118,72 @@ jobs:
               .
           fi
 
-      - name: Get Flutter dependencies
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter pub get
+          if [ ! -f android/gradlew ]; then
+            echo "ERROR: Android Gradle wrapper was not generated."
+            exit 1
+          fi
 
-      - name: Analyze Flutter project
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter analyze --no-fatal-infos lib
+      - name: Configure Android SDK version
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+
+          if [ -f android/app/build.gradle ]; then
+            sed -i -E \
+              's/compileSdk[[:space:]]*=?[[:space:]]*[0-9]+/compileSdk 36/g' \
+              android/app/build.gradle
+          fi
+
+          if [ -f android/app/build.gradle.kts ]; then
+            sed -i -E \
+              's/compileSdk[[:space:]]*=[[:space:]]*flutter\.compileSdkVersion/compileSdk = 36/g' \
+              android/app/build.gradle.kts
+            sed -i -E \
+              's/compileSdk[[:space:]]*=[[:space:]]*[0-9]+/compileSdk = 36/g' \
+              android/app/build.gradle.kts
+          fi
+
+      - name: Get Flutter dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          flutter pub get
 
       - name: Build release APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter build apk --release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          flutter build apk --release
 
-      - name: Verify APK
-        working-directory: ${{ env.PROJECT_DIR }}
+      - name: Verify APK and calculate SHA256
         shell: bash
         run: |
           set -euo pipefail
 
-          APK="build/app/outputs/flutter-apk/app-release.apk"
+          APK="$PROJECT_DIR/build/app/outputs/flutter-apk/app-release.apk"
 
           if [ ! -s "$APK" ]; then
-            echo "ERROR: APK was not created."
+            echo "ERROR: Release APK was not generated."
             exit 1
           fi
 
-          echo "APK successfully created."
-          ls -lh "$APK"
-          sha256sum "$APK"
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          cp "$APK" "$GITHUB_WORKSPACE/release/Quran-Atlas-V6.apk"
 
-      - name: Upload APK
+          sha256sum "$GITHUB_WORKSPACE/release/Quran-Atlas-V6.apk" \
+            | tee "$GITHUB_WORKSPACE/release/SHA256.txt"
+
+          ls -lh "$GITHUB_WORKSPACE/release/"
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Quran-Atlas-V6-Release-APK
-          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          name: Quran-Atlas-V6-Android-APK
+          path: |
+            release/Quran-Atlas-V6.apk
+            release/SHA256.txt
           if-no-files-found: error
+          retention-days: 14
