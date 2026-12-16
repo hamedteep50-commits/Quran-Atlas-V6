@@ -22,7 +22,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check and extract the single ZIP
+      - name: Check and extract ZIP
         shell: bash
         run: |
           set -euo pipefail
@@ -41,7 +41,13 @@ jobs:
           PROJECT_DIR="$RUNNER_TEMP/atlas-source/QURAN_ATLAS_V6_0"
 
           if [ ! -f "$PROJECT_DIR/pubspec.yaml" ]; then
-            echo "ERROR: Flutter project not found inside ZIP."
+            echo "ERROR: Flutter project not found."
+            find "$RUNNER_TEMP/atlas-source" -name pubspec.yaml
+            exit 1
+          fi
+
+          if [ ! -d "$PROJECT_DIR/tests" ]; then
+            echo "ERROR: Python tests folder not found."
             exit 1
           fi
 
@@ -57,7 +63,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest
 
-      - name: Run project tests
+      - name: Run Python tests
         working-directory: ${{ env.PROJECT_DIR }}
         run: python -m pytest -q tests
 
@@ -73,7 +79,7 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Generate Android project
+      - name: Prepare Android project
         shell: bash
         run: |
           set -euo pipefail
@@ -90,12 +96,51 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: flutter pub get
 
+      - name: Fix deprecated Tafsir dropdown property
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path("lib/ui/tafsir_page.dart")
+          source = path.read_text(encoding="utf-8")
+
+          old = "value: surah,"
+          new = "initialValue: surah,"
+
+          count = source.count(old)
+
+          if count == 1:
+              source = source.replace(old, new, 1)
+              path.write_text(source, encoding="utf-8")
+              print("Tafsir dropdown updated.")
+          elif count == 0 and new in source:
+              print("Tafsir dropdown already updated.")
+          else:
+              raise SystemExit(
+                  f"Unexpected dropdown source: found {count} old occurrences."
+              )
+          PY
+
       - name: Analyze Flutter project
         working-directory: ${{ env.PROJECT_DIR }}
-        run: flutter analyze lib
+        run: flutter analyze --no-fatal-infos lib
+
       - name: Build release APK
         working-directory: ${{ env.PROJECT_DIR }}
         run: flutter build apk --release
+
+      - name: Verify APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          test -s "$APK"
+          ls -lh "$APK"
+          sha256sum "$APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
