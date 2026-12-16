@@ -92,6 +92,72 @@ jobs:
 
           cp -R "$RUNNER_TEMP/android-scaffold/android" "$PROJECT_DIR/android"
 
+      - name: Install Android SDK 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platforms;android-36"
+
+      - name: Set Android compileSdk to 36
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          candidates = [
+              Path("android/app/build.gradle.kts"),
+              Path("android/app/build.gradle"),
+          ]
+
+          gradle_file = next((p for p in candidates if p.is_file()), None)
+
+          if gradle_file is None:
+              raise SystemExit("ERROR: Android app Gradle file not found.")
+
+          source = gradle_file.read_text(encoding="utf-8")
+
+          patterns = [
+              r'compileSdk\s*=\s*flutter\.compileSdkVersion',
+              r'compileSdkVersion\s+flutter\.compileSdkVersion',
+              r'compileSdkVersion\s*=\s*34',
+              r'compileSdk\s*=\s*34',
+          ]
+
+          updated = False
+
+          for pattern in patterns:
+              source, count = re.subn(
+                  pattern,
+                  lambda _: (
+                      "compileSdk = 36"
+                      if "compileSdk =" in pattern
+                      else "compileSdkVersion 36"
+                  ),
+                  source,
+                  count=1,
+              )
+              if count:
+                  updated = True
+                  break
+
+          if not updated:
+              if re.search(r'compileSdk\s*=\s*36|compileSdkVersion\s+36', source):
+                  print("compileSdk is already 36.")
+              else:
+                  raise SystemExit(
+                      "ERROR: Could not safely update compileSdk. "
+                      "Gradle file format is unexpected."
+                  )
+
+          gradle_file.write_text(source, encoding="utf-8")
+          print(f"compileSdk 36 configured in {gradle_file}")
+          PY
+
       - name: Get Flutter dependencies
         working-directory: ${{ env.PROJECT_DIR }}
         run: flutter pub get
