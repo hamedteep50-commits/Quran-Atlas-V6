@@ -1,0 +1,106 @@
+name: Quran Atlas V6 - Android APK
+
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '*.zip'
+      - '.github/workflows/main.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Test and Build Quran Atlas APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check and extract the single ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mapfile -t ZIP_FILES < <(find . -maxdepth 1 -type f -name '*.zip')
+
+          if [ "${#ZIP_FILES[@]}" -ne 1 ]; then
+            echo "ERROR: Exactly one ZIP is required."
+            printf '%s\n' "${ZIP_FILES[@]}"
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/atlas-source"
+          unzip -q "${ZIP_FILES[0]}" -d "$RUNNER_TEMP/atlas-source"
+
+          PROJECT_DIR="$RUNNER_TEMP/atlas-source/QURAN_ATLAS_V6_0"
+
+          if [ ! -f "$PROJECT_DIR/pubspec.yaml" ]; then
+            echo "ERROR: Flutter project not found inside ZIP."
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest
+
+      - name: Run project tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python -m pytest -q tests
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          flutter create \
+            --platforms=android \
+            --org org.quranatlas \
+            --project-name quran_atlas \
+            "$RUNNER_TEMP/android-scaffold"
+
+          cp -R "$RUNNER_TEMP/android-scaffold/android" "$PROJECT_DIR/android"
+
+      - name: Get Flutter dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter pub get
+
+      - name: Analyze Flutter project
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter analyze
+
+      - name: Build release APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Quran-Atlas-V6-Release-APK
+          path: ${{ env.PROJECT_DIR }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
