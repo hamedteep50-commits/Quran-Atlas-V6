@@ -44,7 +44,6 @@ jobs:
 
           if [ "${#ZIPS[@]}" -ne 1 ]; then
             echo "ERROR: Exactly one ZIP file is required."
-            printf '%s\n' "${ZIPS[@]:-No ZIP found}"
             exit 1
           fi
 
@@ -95,7 +94,7 @@ jobs:
           accept-android-sdk-licenses: true
           packages: 'platform-tools'
 
-      - name: Install Android SDK components
+      - name: Install Android SDK
         shell: bash
         run: |
           set -euo pipefail
@@ -132,99 +131,160 @@ jobs:
               .
           fi
 
-          if [ ! -f android/gradlew ]; then
-            echo "ERROR: Android Gradle wrapper missing."
-            exit 1
-          fi
+          test -f android/gradlew
 
-      - name: Configure Android SDK and JVM 17
+      - name: Fix Android Gradle compatibility
         shell: bash
         run: |
           set -euo pipefail
           cd "$PROJECT_DIR"
 
-          if [ -f android/app/build.gradle ]; then
-            sed -i -E \
-              's/compileSdk[[:space:]]*=?[[:space:]]*[0-9]+/compileSdk 36/g' \
-              android/app/build.gradle
-          elif [ -f android/app/build.gradle.kts ]; then
-            sed -i -E \
-              's/compileSdk[[:space:]]*=[[:space:]]*flutter\.compileSdkVersion/compileSdk = 36/g' \
-              android/app/build.gradle.kts
-            sed -i -E \
-              's/compileSdk[[:space:]]*=[[:space:]]*[0-9]+/compileSdk = 36/g' \
-              android/app/build.gradle.kts
+          APP_GRADLE=""
+
+          if [ -f android/app/build.gradle.kts ]; then
+            APP_GRADLE="android/app/build.gradle.kts"
+          elif [ -f android/app/build.gradle ]; then
+            APP_GRADLE="android/app/build.gradle"
           else
-            echo "ERROR: app Gradle file not found."
+            echo "ERROR: App Gradle file not found."
             exit 1
           fi
 
-          python3 - <<'PY'
+          python3 - "$APP_GRADLE" <<'PY'
           from pathlib import Path
+          import re
+          import sys
 
-          groovy = Path("android/app/build.gradle")
-          kotlin = Path("android/app/build.gradle.kts")
+          p = Path(sys.argv[1])
+          content = p.read_text()
 
-          if groovy.exists():
-              p = groovy
-              block = r"""
-          
-          // Quran Atlas: consistent Java/Kotlin JVM target and desugaring
-          android {
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-                  coreLibraryDesugaringEnabled true
-              }
-              kotlinOptions {
-                  jvmTarget = '17'
-              }
-          }
+          marker = "// Quran Atlas: consistent Java/Kotlin JVM target and desugaring"
 
-          dependencies {
-              coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
-          }
-          """
-          elif kotlin.exists():
-              p = kotlin
-              block = r"""
-          
-          // Quran Atlas: consistent Java/Kotlin JVM target and desugaring
-          android {
+          # Remove the old workflow-generated duplicate block.
+          if marker in content:
+              content = content[:content.index(marker)].rstrip()
+
+          is_kts = p.suffix == ".kts"
+
+          # Align Java compilation with Kotlin JVM 17.
+          content = content.replace(
+              "JavaVersion.VERSION_1_8",
+              "JavaVersion.VERSION_17"
+          )
+          content = content.replace(
+              "JavaVersion.VERSION_11",
+              "JavaVersion.VERSION_17"
+          )
+
+          # Update existing compileOptions block, without adding
+          # a second android block.
+          match = re.search(
+              r'compileOptions\s*\{([^}]*)\}',
+              content,
+              re.DOTALL
+          )
+
+          if match:
+              inner = match.group(1)
+
+              if is_kts:
+                  if "sourceCompatibility" not in inner:
+                      inner += "\n        sourceCompatibility = JavaVersion.VERSION_17"
+                  if "targetCompatibility" not in inner:
+                      inner += "\n        targetCompatibility = JavaVersion.VERSION_17"
+                  if "isCoreLibraryDesugaringEnabled" not in inner:
+                      inner += "\n        isCoreLibraryDesugaringEnabled = true"
+              else:
+                  if "sourceCompatibility" not in inner:
+                      inner += "\n        sourceCompatibility JavaVersion.VERSION_17"
+                  if "targetCompatibility" not in inner:
+                      inner += "\n        targetCompatibility JavaVersion.VERSION_17"
+                  if "coreLibraryDesugaringEnabled" not in inner:
+                      inner += "\n        coreLibraryDesugaringEnabled true"
+
+              content = (
+                  content[:match.start(1)]
+                  + inner
+                  + content[match.end(1):]
+              )
+          else:
+              android_match = re.search(r'\bandroid\s*\{', content)
+
+              if not android_match:
+                  raise SystemExit("ERROR: android block not found.")
+
+              if is_kts:
+                  block = """
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
                   targetCompatibility = JavaVersion.VERSION_17
                   isCoreLibraryDesugaringEnabled = true
               }
-              kotlinOptions {
-                  jvmTarget = "17"
+          """
+              else:
+                  block = """
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+                  coreLibraryDesugaringEnabled true
               }
-          }
+          """
+
+              insert_at = android_match.end()
+              content = content[:insert_at] + "\n" + block + content[insert_at:]
+
+          # Add the desugaring dependency only once.
+          if "desugar_jdk_libs" not in content:
+              if is_kts:
+                  content += """
 
           dependencies {
               coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
           }
           """
-          else:
-              raise SystemExit("ERROR: Android app Gradle file missing.")
+              else:
+                  content += """
 
-          content = p.read_text()
+          dependencies {
+              coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'
+          }
+          """
 
-          # Remove a previous copy of this workflow's generated block.
-          marker = "// Quran Atlas: consistent Java/Kotlin JVM target and desugaring"
-          if marker in content:
-              content = content[:content.index(marker)].rstrip()
-
-          p.write_text(content.rstrip() + "\n" + block + "\n")
+          p.write_text(content.rstrip() + "\n")
+          print("Updated:", p)
           print("Java target: 17")
-          print("Kotlin target: 17")
-          print("Core library desugaring: enabled")
+          print("Desugaring: enabled")
+          print("Duplicate generated Android block: removed")
           PY
 
-          echo "Checking Gradle configuration:"
-          grep -n -E \
-            'VERSION_17|jvmTarget|CoreLibraryDesugaring|desugar_jdk_libs' \
-            android/app/build.gradle* || true
+          # Set AGP 9 compatibility flags.
+          PROPS="android/gradle.properties"
+          touch "$PROPS"
+
+          python3 - "$PROPS" <<'PY'
+          from pathlib import Path
+          import sys
+
+          p = Path(sys.argv[1])
+          lines = p.read_text().splitlines()
+
+          settings = {
+              "android.builtInKotlin": "false",
+              "android.newDsl": "false",
+          }
+
+          for key, value in settings.items():
+              lines = [
+                  line for line in lines
+                  if not line.strip().startswith(key + "=")
+              ]
+              lines.append(f"{key}={value}")
+
+          p.write_text("\n".join(lines) + "\n")
+          print(p.read_text())
+          PY
+
+          echo "Gradle compatibility configured."
 
       - name: Get Flutter dependencies
         shell: bash
@@ -252,7 +312,7 @@ jobs:
 
           flutter build apk --release
 
-      - name: Verify APK and calculate SHA256
+      - name: Verify APK and SHA256
         shell: bash
         run: |
           set -euo pipefail
@@ -266,8 +326,7 @@ jobs:
 
           mkdir -p "$GITHUB_WORKSPACE/release"
 
-          cp "$APK" \
-            "$GITHUB_WORKSPACE/release/Quran-Atlas-V6.apk"
+          cp "$APK" "$GITHUB_WORKSPACE/release/Quran-Atlas-V6.apk"
 
           sha256sum \
             "$GITHUB_WORKSPACE/release/Quran-Atlas-V6.apk" \
@@ -275,7 +334,7 @@ jobs:
 
           ls -lh "$GITHUB_WORKSPACE/release/"
 
-      - name: Upload release APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Quran-Atlas-V6-APK
